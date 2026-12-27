@@ -1,0 +1,6 @@
+*.p12
+*.aar
+build/
+.gradle/
+local.properties
+__pycache__/

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="asphalt">#23262D</color>
+    <color name="lane">#FFC629</color>
+    <color name="line">#F3F4F6</color>
+    <color name="line_off">#4A4F5A</color>
+    <color name="muted">#B4B9C4</color>
+    <color name="go">#3DD68C</color>
+</resources>

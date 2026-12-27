@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">میگ‌میگ</string>
+    <string name="channel">وضعیت اتصال</string>
+    <string name="connect">وصل شو</string>
+    <string name="disconnect">قطع کن</string>
+    <string name="off">وصل نیستید</string>
+    <string name="off_hint">برای اتصال، دکمه را بزنید.</string>
+    <string name="welcome">خوش آمدید</string>
+    <string name="welcome_hint">کد دعوت را کپی کنید و دکمه را بزنید.</string>
+    <string name="connecting">در حال اتصال…</string>
+    <string name="connected">وصل هستید</string>
+    <string name="retrying">در جست‌وجوی مسیر دیگر…</string>
+    <string name="retrying_hint">اینترنت ضعیف است یا مسیرها بسته‌اند. خودکار دوباره تلاش می‌کنیم.</string>
+    <string name="no_network">گوشی اینترنت ندارد</string>
+    <string name="no_network_hint">با روشن شدن وای‌فای یا دیتا، خودکار وصل می‌شود.</string>
+    <string name="route_detail">%1$s، %2$s میلی‌ثانیه</string>
+    <string name="choose_route">انتخاب مسیر</string>
+    <string name="auto">خودکار (پیشنهادی)</string>
+    <string name="enter_code">کد دعوت</string>
+    <string name="code_hint">کد را اینجا بچسبانید</string>
+    <string name="save">ذخیره و اتصال</string>
+    <string name="cancel">انصراف</string>
+    <string name="paste_code">وارد کردن کد</string>
+    <string name="always">همیشه وصل</string>
+    <string name="always_text">در صفحهٔ بعد، چرخ‌دندهٔ کنار «میگ‌میگ» را بزنید و Always-on VPN را روشن کنید. بعد از خاموش و روشن شدن گوشی هم خودکار وصل می‌شود.</string>
+    <string name="open_settings">باز کردن تنظیمات</string>
+    <string name="import_title">این کد ذخیره شود؟</string>
+    <string name="import_text">اینترنت شما از سرور صاحب این کد رد می‌شود. فقط کد کسی را ذخیره کنید که به او اعتماد دارید.</string>
+    <string name="new_version">نسخهٔ جدید آماده است: دانلود</string>
+    <string name="err_code">این کد درست نیست. کل پیام را دوباره کپی کنید.</string>
+    <string name="err_no_code">اول کد دعوت را وارد کنید.</string>
+    <string name="err_permission">بدون اجازهٔ VPN نمی‌توان وصل شد.</string>
+    <string name="err_start">اتصال شروع نشد: %1$s</string>
+</resources>
