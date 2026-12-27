@@ -9,7 +9,7 @@
   python3 migmig.py appkey                    create the Android signing key for GitHub
 """
 import argparse, base64, gzip, hashlib, ipaddress, json, os, pwd, re, secrets
-import socket, ssl, subprocess, sys, tempfile, urllib.request, uuid
+import socket, ssl, subprocess, sys, tempfile, time, urllib.request, uuid
 from pathlib import Path
 
 XRAY_VERSION = "v26.11.9"  # keep equal to the version in .github/workflows/build.yml
@@ -17,6 +17,8 @@ STATE = Path(os.environ.get("MIGMIG_STATE", "/etc/migmig"))
 XRAY_CONF = Path(os.environ.get("MIGMIG_XRAY_CONF", "/usr/local/etc/xray"))
 SNI_CANDIDATES = ["www.microsoft.com", "www.amd.com", "www.samsung.com", "www.cisco.com"]
 PREFIX = "migmig1."
+TOOL_VERSION = 2
+XRAY_BIN = "/usr/local/bin/xray"
 
 
 def run(*cmd, data=None, check=True):
@@ -194,6 +196,28 @@ def new_state(routes, urls):
     return {"rev": 1, "routes": routes, "update_urls": urls or [], "priv": pem, "pub": pub, "key": secrets.token_hex(32)}
 
 
+def xray_installed():
+    if not Path(XRAY_BIN).exists():
+        return False
+    return run(XRAY_BIN, "version", check=False).decode().startswith("Xray " + XRAY_VERSION.lstrip("v") + " ")
+
+
+def service_group():
+    """The installer has used 'nobody' and 'xray' as service users, so ask systemd which one it is."""
+    user = run("systemctl", "show", "xray", "-p", "User", "--value").decode().strip()
+    return pwd.getpwnam(user or "root").pw_gid
+
+
+def check_running():
+    """systemctl restart succeeds even if Xray stops a moment later, so look again."""
+    time.sleep(3)
+    active = run("systemctl", "is-active", "xray", check=False).decode().strip() == "active"
+    ports = run("ss", "-Hlntu", "sport = :443", check=False).decode()
+    if not active or "tcp" not in ports or "udp" not in ports:
+        log = run("journalctl", "-u", "xray", "-n", "15", "--no-pager", "-o", "cat", check=False).decode()
+        sys.exit("Xray did not start. Send these lines for help:\n" + log + ports)
+
+
 def cmd_install(a):
     if (STATE / "state.json").exists() and not a.force:
         sys.exit("Already installed. Use 'show'. ('install --force' creates new keys and breaks old invite codes.)")
@@ -202,7 +226,8 @@ def cmd_install(a):
     if not a.render_only:
         if os.geteuid() != 0:
             sys.exit("Run with sudo.")
-        print("[1/4] Installing Xray ...")
+        print(f"MigMig tool {TOOL_VERSION}\n[1/4] Installing Xray ...")
+    if not a.render_only and not xray_installed():
         with tempfile.NamedTemporaryFile(suffix=".sh") as f:
             f.write(urllib.request.urlopen(
                 "https://github.com/XTLS/Xray-install/raw/main/install-release.sh", timeout=30).read())
@@ -217,7 +242,8 @@ def cmd_install(a):
     save_state(new_state(routes, a.update_url))
     if a.render_only:
         return
-    gid = pwd.getpwnam("nobody").pw_gid
+    gid = service_group()
+    os.chmod(XRAY_CONF, 0o755)
     for f in ("config.json", "migmig.key", "migmig.crt"):
         os.chown(XRAY_CONF / f, 0, gid)
         os.chmod(XRAY_CONF / f, 0o640)
@@ -229,12 +255,14 @@ def cmd_install(a):
     if b"Status: active" in (run("ufw", "status", check=False) if Path("/usr/sbin/ufw").exists() else b""):
         for port in ["443/tcp", "443/udp"] + (["8443/tcp"] if a.cdn_domain else []):
             run("ufw", "allow", port)
-    run("/usr/local/bin/xray", "run", "-test", "-config", str(XRAY_CONF / "config.json"))
+    run(XRAY_BIN, "run", "-test", "-config", str(XRAY_CONF / "config.json"))
     run("systemctl", "enable", "xray")
     run("systemctl", "restart", "xray")
-    print("\nDone. If your provider has its own firewall panel, open 443 TCP and 443 UDP there"
+    check_running()
+    print("\nServer is running: OK\nIf your provider has its own firewall panel, open 443 TCP and 443 UDP there"
           + (" and 8443 TCP." if a.cdn_domain else "."))
-    cmd_show(a)
+    print("\nThe invite code is saved. To see it: python3 migmig.py show\n"
+          "Treat it like a password. Do not paste it in public or in a support chat.")
 
 
 def cmd_show(_):

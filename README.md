@@ -21,7 +21,7 @@ sudo python3 migmig.py install --update-url https://raw.githubusercontent.com/US
 
 <div dir="rtl">
 
-آخر کار **کد دعوت** چاپ می‌شود. اگر شرکت سرور فایروال جدا دارد، پورت ۴۴۳ را برای TCP و UDP باز کنید.
+آخر کار `Server is running: OK` را می‌بینید. **کد دعوت** را با `sudo python3 migmig.py show` ببینید. اگر شرکت سرور فایروال جدا دارد، پورت ۴۴۳ را برای TCP و UDP باز کنید.
 
 ### ۳. کلید امضای اپ را بسازید (فقط یک بار)
 
