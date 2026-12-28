@@ -1,0 +1,77 @@
+name: Build iPhone app
+on:
+  push:
+    branches: [main]
+    paths: ['ios/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  XRAY_VERSION: v26.11.9 # keep equal to XRAY_VERSION in server/migmig.py
+  CORE_SHA256: 7c58346709f1856782a48d8f9926fb815c8ad1bbaf9e5d9dec4ee0cd1f41ed6f
+
+jobs:
+  iphone:
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the Xray core
+        run: |
+          curl -fL --retry 3 -o core.zip \
+            "https://github.com/XTLS/libXray/releases/download/$XRAY_VERSION/libxray-apple-cgo.zip"
+          echo "$CORE_SHA256  core.zip" | shasum -a 256 -c
+          mkdir -p Vendor/unpacked
+          unzip -q core.zip -d Vendor/unpacked
+          found=$(find Vendor/unpacked -type d -name '*.xcframework' | head -1)
+          [ -n "$found" ] || { find Vendor/unpacked -maxdepth 3; exit 1; }
+          mv "$found" Vendor/LibXray.xcframework
+      - name: Make the Xcode project
+        run: |
+          brew install --quiet xcodegen
+          xcodegen generate
+      - name: Compile for iPhone
+        run: |
+          xcodebuild build -quiet -project MigMig.xcodeproj -scheme MigMig -configuration Release \
+            -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
+      - name: Test app and server together
+        run: bash test.sh
+
+      - name: Look for the Apple account
+        id: apple
+        env:
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          if [ -n "$TEAM" ] && [ -n "$KEY" ]; then echo "ready=yes" >> "$GITHUB_OUTPUT"
+          else echo "::notice::Compiled and tested. Without an Apple developer account it cannot be installed on a phone."; fi
+      - name: Sign and send to TestFlight
+        if: steps.apple.outputs.ready == 'yes'
+        env:
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          KEY: ${{ secrets.APPLE_API_KEY }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APP_ID: ${{ vars.APPLE_APP_ID || 'app.migmig.vpn' }}
+        run: |
+          key="$RUNNER_TEMP/AuthKey_$KEY_ID.p8"
+          (umask 077; printf '%s' "$KEY" > "$key")
+          login=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER")
+          xcodebuild archive -quiet -project MigMig.xcodeproj -scheme MigMig -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/MigMig.xcarchive" "${login[@]}" \
+            DEVELOPMENT_TEAM="$TEAM" CODE_SIGN_STYLE=Automatic APP_ID="$APP_ID" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"
+          cat > "$RUNNER_TEMP/export.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$TEAM</string>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/MigMig.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/export.plist" -exportPath "$RUNNER_TEMP/out" "${login[@]}"

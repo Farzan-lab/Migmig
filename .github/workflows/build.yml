@@ -2,7 +2,7 @@ name: Build APK
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md', '**.mig']
+    paths-ignore: ['**.md', '**.mig', 'ios/**', '.github/workflows/ios.yml']
   workflow_dispatch:
 
 permissions:
