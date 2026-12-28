@@ -15,9 +15,9 @@ from pathlib import Path
 XRAY_VERSION = "v26.11.9"  # keep equal to the version in .github/workflows/build.yml
 STATE = Path(os.environ.get("MIGMIG_STATE", "/etc/migmig"))
 XRAY_CONF = Path(os.environ.get("MIGMIG_XRAY_CONF", "/usr/local/etc/xray"))
-SNI_CANDIDATES = ["www.microsoft.com", "www.amd.com", "www.samsung.com", "www.cisco.com"]
+SNI_CANDIDATES = ["www.amd.com", "www.samsung.com", "www.cisco.com"]
 PREFIX = "migmig1."
-TOOL_VERSION = 2
+TOOL_VERSION = 3
 XRAY_BIN = "/usr/local/bin/xray"
 
 
@@ -250,7 +250,10 @@ def cmd_install(a):
     print("[4/4] Starting ...")
     Path("/etc/sysctl.d/90-migmig.conf").write_text(
         "net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n"
-        "net.core.rmem_max=16777216\nnet.core.wmem_max=16777216\n")
+        "net.core.rmem_max=16777216\nnet.core.wmem_max=16777216\n"
+        # Large windows and no slow restart: faster over long distances.
+        "net.ipv4.tcp_rmem=4096 131072 16777216\nnet.ipv4.tcp_wmem=4096 65536 16777216\n"
+        "net.ipv4.tcp_slow_start_after_idle=0\nnet.ipv4.tcp_notsent_lowat=131072\n")
     run("sysctl", "--system", check=False)
     if b"Status: active" in (run("ufw", "status", check=False) if Path("/usr/sbin/ufw").exists() else b""):
         for port in ["443/tcp", "443/udp"] + (["8443/tcp"] if a.cdn_domain else []):

@@ -204,6 +204,7 @@ class MainActivity : Activity() {
         val p = runCatching { Profile.fromInvite(text) }.getOrNull() ?: return toast(R.string.err_code)
         store.profile = p
         store.pinned = null
+        store.forgetRoutes()
         store.lastUpdateCheck = 0
         render()
         connect() // no second tap needed

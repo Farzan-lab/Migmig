@@ -39,7 +39,7 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
     private var core: CoreController? = null
     private var tun: ParcelFileDescriptor? = null
     private var profile: Profile? = null
-    private var proxy: LocalProxy? = null
+    @Volatile private var proxy: LocalProxy? = null
     private var active = 0
     private var failures = 0
     private var lastCheck = 0L
@@ -107,7 +107,9 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
 
         // The tunnel starts on the best guess at once; the race confirms it or finds a better one.
         startCore(p, order[0])
-        val r = Racer().also { racer = it }
+        // On a new network nothing is known yet, so all routes start almost together.
+        val known = pinned >= 0 || store.bestRoute(key) != null
+        val r = Racer(staggerMs = if (known) 1500 else 250).also { racer = it }
         if (stopping) return
         val px = proxy!!
         val win = r.race(order) { i, ms, onOpen -> px.ping(CoreConfig.user(i), ms, onOpen) }
@@ -118,11 +120,35 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         if (win.route != active) startCore(p, win.route)
         failures = 0
         lastCheck = SystemClock.elapsedRealtime()
-        store.setBestRoute(key, p.routes[win.route].id)
+        if (pinned < 0 && !store.isTuned(key)) store.setBestRoute(key, p.routes[win.route].id)
         VpnState.set(Phase.CONNECTED, p.routes[win.route].name, win.ms)
         showNote(getString(R.string.connected))
         scheduleCheck()
         updateProfile(viaTunnel = true)
+        if (pinned < 0) measureRoutes(p, key)
+    }
+
+    /**
+     * Once a day per network: finds the route with the best real speed, for the next connection.
+     * The current connection is not interrupted, so videos and calls go on.
+     */
+    private fun measureRoutes(p: Profile, key: String) {
+        if (p.routes.size < 2 || store.isTuned(key)) return
+        val px = proxy ?: return
+        val current = active
+        Thread {
+            Thread.sleep(5_000) // the first pages of the user come first
+            val times = HashMap<Int, Long>()
+            for (i in p.routes.indices.sortedByDescending { it == current }.take(6)) {
+                if (stopping || proxy !== px) return@Thread
+                runCatching { px.timeDownload(CoreConfig.user(i)) }.onSuccess { times[i] = it }
+                if (i == current && i !in times) return@Thread // the test site itself may be unreachable
+            }
+            val best = times.minByOrNull { it.value } ?: return@Thread
+            // A small difference is only noise.
+            val pick = if (best.value < times.getValue(current) * 0.75) best.key else current
+            engine.post { if (!stopping && proxy === px) store.setTuned(key, p.routes[pick].id) }
+        }.start()
     }
 
     private fun onAllFailed() {
@@ -263,6 +289,7 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         // Skip if nothing is new, or if the user entered another code meanwhile.
         if (fresh == null || store.profile?.json?.toString() != old.json.toString()) return
         store.profile = fresh
+        store.forgetRoutes()
         profile = fresh
         failures = 0
         reconnect(0)

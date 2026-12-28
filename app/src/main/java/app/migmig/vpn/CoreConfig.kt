@@ -50,14 +50,16 @@ object CoreConfig {
         rules.put(obj("ip" to arr("::/0"), "outboundTag" to "block"))
         rules.put(obj("ip" to arr(*PRIVATE.toTypedArray()), "outboundTag" to "direct"))
         rules.put(obj("domain" to arr(*(DIRECT + profile.direct).toTypedArray()), "outboundTag" to "direct"))
-        // QUIC inside a TCP tunnel is slow. Without it, apps fall back to normal HTTPS.
-        rules.put(obj("network" to "udp", "port" to "443", "outboundTag" to "block"))
+        // QUIC inside a TCP tunnel is slow, so there apps fall back to normal HTTPS. Hysteria carries it well.
+        if (profile.routes[active].outbound.optString("protocol") != "hysteria") rules.put(obj("network" to "udp", "port" to "443", "outboundTag" to "block"))
         rules.put(obj("network" to "tcp,udp", "outboundTag" to user(active)))
 
         return obj(
             "log" to obj("access" to "none", "loglevel" to "none"),
             "dns" to obj(
                 "tag" to "dns", "queryStrategy" to "UseIPv4",
+                // Known names are answered at once and refreshed in the background.
+                "serveStale" to true, "serveExpiredTTL" to 86_400,
                 "servers" to arr("https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"),
             ),
             "policy" to obj("levels" to obj("0" to obj("handshake" to 8, "connIdle" to 180))),

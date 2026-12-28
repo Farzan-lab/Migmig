@@ -51,17 +51,25 @@ class LocalProxy(private val port: Int, private val pass: String) {
             tls.sslParameters = tls.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
             tls.use {
                 it.outputStream.write(
-                    "GET ${u.file.ifEmpty { "/" }} HTTP/1.1\r\nHost: ${u.host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n".toByteArray(),
+                    "GET ${u.file.ifEmpty { "/" }} HTTP/1.1\r\nHost: ${u.host}\r\nUser-Agent: Mozilla/5.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n".toByteArray(),
                 )
                 val head = readHead(it.inputStream)
                 if (!head.startsWith2xx()) throw IOException("http " + head.lineSequence().first())
                 val body = readAll(it.inputStream)
-                return String(if (head.contains("transfer-encoding: chunked", true)) unchunk(body) else body)
+                return String(if (head.contains("transfer-encoding: chunked", true)) unchunk(body) else body, Charsets.UTF_8)
             }
         }
     }
 
+    /** Milliseconds for a small download: this counts both delay and real speed. */
+    fun timeDownload(user: String): Long {
+        val t = System.nanoTime()
+        if (fetch(user, "https://speed.cloudflare.com/__down?bytes=$TEST_BYTES").length < TEST_BYTES) throw IOException("cut off")
+        return (System.nanoTime() - t) / 1_000_000
+    }
+
     companion object {
+        private const val TEST_BYTES = 400_000
         private const val PING_HOST = "www.gstatic.com"
         private const val MAX_BODY = 1024 * 1024
 
