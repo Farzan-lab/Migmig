@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="asphalt">#23262D</color>
-    <color name="lane">#FFC629</color>
-    <color name="line">#F3F4F6</color>
-    <color name="line_off">#4A4F5A</color>
-    <color name="muted">#B4B9C4</color>
-    <color name="go">#3DD68C</color>
+    <color name="paper">#FAFAF5</color>
+    <color name="ink">#2B2A2E</color>
+    <color name="muted">#66625D</color>
+    <color name="lane">#F2AE2E</color>
+    <color name="quiet">#E9E5DA</color>
+    <color name="go">#2F9E68</color>
+    <color name="link">#9A5B12</color>
+    <!-- The MigMig title: letters, and the lines around them -->
+    <color name="title">#1D1C20</color>
+    <color name="title_line">#1D1C20</color>
 </resources>

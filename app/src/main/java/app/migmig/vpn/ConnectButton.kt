@@ -1,133 +1,141 @@
 package app.migmig.vpn
 
-import android.animation.ArgbEvaluator
-import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.Typeface
-import android.view.MotionEvent
+import android.graphics.RectF
+import android.os.SystemClock
 import android.view.View
-import android.widget.Button
+import kotlin.math.pow
 
-/** The one big button. Yellow: tap to go. Turning ring: working. Green ring: connected. */
+/**
+ * The bird's stage. Empty until the user taps "connect". Then the bird comes running from far away and
+ * keeps running until the VPN is really connected. Only then it stops, and the green circle closes
+ * around it. Frames are read one at a time into the same memory, and at rest nothing is redrawn.
+ */
 class ConnectButton(context: Context) : View(context) {
-    enum class Mode { READY, BUSY, ON }
+    enum class Mode { EMPTY, RUN, WAIT, ON }
 
     private val d = resources.displayMetrics.density
-    private val asphalt = context.getColor(R.color.asphalt)
-    private val lane = context.getColor(R.color.lane)
-    private val go = context.getColor(R.color.go)
-    private val line = context.getColor(R.color.line)
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val picture = Paint(Paint.FILTER_BITMAP_FLAG)
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 7 * d
+        strokeWidth = 6 * d
         strokeCap = Paint.Cap.ROUND
+        color = context.getColor(R.color.go)
     }
-    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER
-        typeface = Typeface.DEFAULT_BOLD
-        textSize = 25 * resources.displayMetrics.scaledDensity
-    }
-    private val chevrons = Path()
-    private val evaluator = ArgbEvaluator()
-    private var fillColor = lane
-    private var ringColor = lane
-    private var inkColor = asphalt
-    private var change: ValueAnimator? = null
+    private val area = RectF()
+    private var bitmap: Bitmap? = null
+    private var loaded = -1
     private var mode: Mode? = null
 
-    var label = ""
-        set(v) {
-            field = v
-            contentDescription = v
-            invalidate()
-        }
-
-    init {
-        isClickable = true
-        isFocusable = true
-    }
+    private var way = 0f // 0: at the horizon, 1: in front of the user
+    private var alpha = 0f
+    private var runMs = 0L
+    private var stopMs = 0L // time since the bird stopped, for the smile and the circle
+    private var last = 0L
 
     fun show(next: Mode) {
         if (mode == next) return
         val first = mode == null
+        if (next == Mode.RUN && (mode == Mode.EMPTY || first)) way = 0f
+        if (next != Mode.ON) stopMs = 0
+        // Opened while already connected: show the last picture, not the whole story again.
+        if (first && next == Mode.ON) stopMs = LONG_AGO
+        if (first && next != Mode.RUN || next == Mode.WAIT) way = 1f
+        if (next != Mode.EMPTY) alpha = 1f
         mode = next
-        val from = intArrayOf(fillColor, ringColor, inkColor)
-        val to = when (next) {
-            Mode.READY -> intArrayOf(lane, lane, asphalt)
-            Mode.BUSY -> intArrayOf(asphalt, lane, line)
-            Mode.ON -> intArrayOf(asphalt, go, line)
-        }
-        change?.cancel()
-        change = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = if (first) 0 else 280
-            addUpdateListener {
-                val f = it.animatedValue as Float
-                fillColor = evaluator.evaluate(f, from[0], to[0]) as Int
-                ringColor = evaluator.evaluate(f, from[1], to[1]) as Int
-                inkColor = evaluator.evaluate(f, from[2], to[2]) as Int
-                invalidate()
-            }
-            start()
-        }
+        last = 0
+        invalidate()
     }
 
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        val scale = when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> 0.95f
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 1f
-            else -> return super.onTouchEvent(e)
+    private fun load(n: Int) {
+        if (n == loaded) return
+        val o = BitmapFactory.Options().apply {
+            inScaled = false
+            inMutable = true
+            inSampleSize = 1
+            inBitmap = bitmap
         }
-        animate().scaleX(scale).scaleY(scale).setDuration(110).start()
-        return super.onTouchEvent(e)
+        bitmap = BitmapFactory.decodeResource(resources, FRAMES[n - FIRST], o)?.apply { setHasMipMap(true) }
+        loaded = n
     }
-
-    override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
 
     override fun onDraw(c: Canvas) {
-        val cx = width / 2f
-        val cy = height / 2f
-        val r = minOf(cx, cy) - ring.strokeWidth
-        fill.color = fillColor
-        c.drawCircle(cx, cy, r, fill)
-        ring.color = ringColor
-        if (mode == Mode.BUSY) {
-            ring.alpha = 60
-            c.drawCircle(cx, cy, r, ring)
-            ring.alpha = 255
-            val a = (android.os.SystemClock.uptimeMillis() % 1100) / 1100f * 360
-            c.drawArc(cx - r, cy - r, cx + r, cy + r, a, 80f, false, ring)
-            if (isShown) postInvalidateOnAnimation()
-        } else {
-            c.drawCircle(cx, cy, r, ring)
+        val now = SystemClock.uptimeMillis()
+        val dt = if (last == 0L) 0L else (now - last).coerceAtMost(120)
+        last = now
+        var next = 0L // milliseconds until the next picture, 0: nothing moves any more
+        val n: Int
+        when (mode) {
+            Mode.RUN, Mode.ON -> {
+                // A fast connection is never held back: the bird simply sprints the rest of the way.
+                way = (way + dt / if (mode == Mode.ON) SPRINT_MS else APPROACH_MS).coerceAtMost(1f)
+                runMs += dt
+                if (mode == Mode.ON && way >= 1f) {
+                    stopMs += dt
+                    val i = (stopMs / STEP).toInt().coerceAtMost(STOP.size - 1)
+                    n = STOP[i]
+                    if (i < STOP.size - 1) next = 1
+                } else {
+                    n = RUN[(runMs / STEP % RUN.size).toInt()]
+                    next = 1
+                }
+            }
+            Mode.WAIT -> n = STAND
+            else -> { // the bird fades away
+                alpha -= dt / 220f
+                if (alpha <= 0f || loaded < 0) return
+                n = loaded
+                next = 1
+            }
         }
-        fill.color = inkColor
-        chevron(c, cx - 27 * d, cy - 42 * d)
-        chevron(c, cx - 3 * d, cy - 42 * d)
-        text.color = inkColor
-        // Shrinks the label when the phone uses very large fonts.
-        val w = text.measureText(label)
-        val fit = minOf(1f, 1.6f * r / maxOf(w, 1f))
-        c.save()
-        c.translate(cx, cy + 38 * d)
-        c.scale(fit, fit)
-        c.drawText(label, 0f, 0f, text)
-        c.restore()
+        load(n)
+
+        // Simple perspective: size and distance from the vanishing point grow together.
+        val near = 1 - (1 - way).pow(1.35f)
+        val s = 1 / (1 + 11 * (1 - near))
+        val size = height.toFloat()
+        val farX = width * 0.10f
+        val farY = size * 0.42f
+        val x = farX + (width / 2f - farX) * s
+        val feet = farY + (size * FEET - farY) * s
+        val top = feet - size * FEET * s
+        area.set(x - size / 2 * s, top, x + size / 2 * s, top + size * s)
+        picture.alpha = (alpha.coerceIn(0f, 1f) * 255).toInt()
+        bitmap?.let { c.drawBitmap(it, null, area, picture) }
+
+        if (mode == Mode.ON && way >= 1f) {
+            val sweep = ((stopMs - RING_AFTER) / RING_MS).coerceIn(0f, 1f)
+            val edge = ring.strokeWidth / 2 + 1
+            area.set((width - size) / 2 + edge, edge, (width + size) / 2 - edge, size - edge)
+            if (sweep > 0f) c.drawArc(area, -90f, 360 * (1 - (1 - sweep).pow(3)), false, ring)
+        }
+        if (next > 0 && isShown) postInvalidateOnAnimation()
     }
 
-    private fun chevron(c: Canvas, x: Float, y: Float) {
-        val h = 40 * d
-        chevrons.rewind()
-        chevrons.moveTo(x, y)
-        chevrons.lineTo(x + 13 * d, y)
-        chevrons.lineTo(x + 30 * d, y + h / 2)
-        chevrons.lineTo(x + 13 * d, y + h)
-        chevrons.lineTo(x, y + h)
-        chevrons.lineTo(x + 17 * d, y + h / 2)
-        chevrons.close()
-        c.drawPath(chevrons, fill)
+    private companion object {
+        const val STEP = 100L // the animation was drawn at 10 pictures a second
+        const val LONG_AGO = 60_000L
+        const val APPROACH_MS = 2_000f
+        const val SPRINT_MS = 650f
+        const val RING_AFTER = 350L
+        const val RING_MS = 600f
+        const val FEET = 0.87f // where the ground is in every picture
+        const val FIRST = 4
+        const val STAND = 13
+        val RUN = (4..11).toList()
+        val STOP = (12..29).toList()
+        val FRAMES = intArrayOf(
+            R.drawable.bird_04, R.drawable.bird_05, R.drawable.bird_06, R.drawable.bird_07,
+            R.drawable.bird_08, R.drawable.bird_09, R.drawable.bird_10, R.drawable.bird_11,
+            R.drawable.bird_12, R.drawable.bird_13, R.drawable.bird_14, R.drawable.bird_15,
+            R.drawable.bird_16, R.drawable.bird_17, R.drawable.bird_18, R.drawable.bird_19,
+            R.drawable.bird_20, R.drawable.bird_21, R.drawable.bird_22, R.drawable.bird_23,
+            R.drawable.bird_24, R.drawable.bird_25, R.drawable.bird_26, R.drawable.bird_27,
+            R.drawable.bird_28, R.drawable.bird_29,
+        )
     }
 }

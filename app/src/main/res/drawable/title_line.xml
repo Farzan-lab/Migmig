@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- "MigMig", drawn from the Knewave font (SIL Open Font License 1.1) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="251dp" android:height="78dp" android:viewportWidth="251" android:viewportHeight="78">
+    <group android:translateY="-22">
+        <path android:fillColor="@color/title_line" android:pathData="M34,97Q142,86 247,92Q142,93 34,97Z" />
+    </group>
+</vector>

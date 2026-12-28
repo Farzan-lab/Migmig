@@ -15,6 +15,10 @@ class Store(context: Context) {
         get() = p.getString("pinned", null)
         set(v) = p.edit().putString("pinned", v).apply()
 
+    var lastLook: Int
+        get() = p.getInt("look", -1)
+        set(v) = p.edit().putInt("look", v).apply()
+
     var lastUpdateCheck: Long
         get() = p.getLong("checked", 0)
         set(v) = p.edit().putLong("checked", v).apply()

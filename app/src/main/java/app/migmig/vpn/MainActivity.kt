@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -26,7 +27,8 @@ import app.migmig.vpn.VpnState.Phase
 
 class MainActivity : Activity() {
     private lateinit var store: Store
-    private lateinit var road: RoadView
+    private lateinit var label: TextView
+    private lateinit var title: TitleView
     private lateinit var button: ConnectButton
     private lateinit var status: TextView
     private lateinit var detail: TextView
@@ -49,22 +51,20 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        dress(Look.next(store)) // new colors on every visit
         VpnState.listener = { render() }
         render()
     }
 
     override fun onStop() {
         VpnState.listener = null
-        road.moving = false
         super.onStop()
     }
 
     // ---------- screen ----------
 
     private fun buildUi(): View {
-        val root = FrameLayout(this).apply { setBackgroundColor(color(R.color.asphalt)) }
-        road = RoadView(this)
-        root.addView(road, FrameLayout.LayoutParams(dp(16), MATCH_PARENT, Gravity.CENTER_HORIZONTAL))
+        val root = FrameLayout(this).apply { setBackgroundColor(color(R.color.paper)) }
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -73,24 +73,38 @@ class MainActivity : Activity() {
         }
         root.addView(column, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-        column.addView(plate(28f, true).apply { setText(R.string.app_name) }, wrap())
+        title = TitleView(this).apply { contentDescription = getString(R.string.app_name) }
+        column.addView(title, wrap())
         column.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
-        button = ConnectButton(this).apply {
+        // As large as the phone allows, also on small screens.
+        val m = resources.displayMetrics
+        val size = minOf((m.widthPixels * 0.62f).toInt(), (m.heightPixels * 0.35f).toInt(), dp(270))
+        button = ConnectButton(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        column.addView(button, LinearLayout.LayoutParams(MATCH_PARENT, size))
+        label = plate(18f, true).apply {
+            setTextColor(color(R.color.ink))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(26).toFloat()
+                setColor(color(R.color.lane))
+            }
+            minWidth = dp(168)
+            minHeight = dp(52)
+            isFocusable = true
             setOnClickListener {
                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 onMainButton()
             }
         }
-        column.addView(button, LinearLayout.LayoutParams(dp(212), dp(212)))
         status = plate(20f, true)
-        column.addView(status, wrap().apply { topMargin = dp(28) })
+        column.addView(status, wrap().apply { topMargin = dp(16) })
         detail = plate(15f, false).apply { setTextColor(color(R.color.muted)) }
         column.addView(detail, wrap())
+        column.addView(label, wrap().apply { topMargin = dp(18) })
         column.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
 
         update = action(R.string.new_version) {
             store.profile?.app?.let { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(it.url))) }
-        }.apply { setTextColor(color(R.color.lane)) }
+        }.apply { setTextColor(color(R.color.link)) }
         column.addView(update, wrap())
         val row = LinearLayout(this)
         routes = action(R.string.choose_route) { chooseRoute() }
@@ -103,16 +117,27 @@ class MainActivity : Activity() {
         return root
     }
 
+    private fun dress(look: Look) {
+        title.paint(look)
+        for (v in listOf(status, detail, routes, always, code)) v.setTextColor(look.text)
+    }
+
     private fun render() {
         val phase = VpnState.phase
         val hasCode = store.profile != null
-        val on = phase == Phase.CONNECTED
-        val busy = phase == Phase.CONNECTING || phase == Phase.RETRYING
-        road.moving = busy
-        road.lineColor = color(if (phase == Phase.OFF) R.color.line_off else if (on) R.color.go else R.color.line)
 
-        button.label = getString(if (!hasCode) R.string.paste_code else if (phase == Phase.OFF) R.string.connect else R.string.disconnect)
-        button.show(if (on) ConnectButton.Mode.ON else if (phase == Phase.OFF) ConnectButton.Mode.READY else ConnectButton.Mode.BUSY)
+        val actionText = getString(if (!hasCode) R.string.paste_code else if (phase == Phase.OFF) R.string.connect else R.string.disconnect)
+        label.text = actionText
+        (label.background as GradientDrawable).setColor(color(if (phase == Phase.OFF) R.color.lane else R.color.quiet))
+        title.racing = phase == Phase.CONNECTING || phase == Phase.RETRYING
+        button.show(
+            when (phase) {
+                Phase.OFF -> ConnectButton.Mode.EMPTY
+                Phase.CONNECTED -> ConnectButton.Mode.ON
+                Phase.NO_NETWORK -> ConnectButton.Mode.WAIT
+                else -> ConnectButton.Mode.RUN
+            },
+        )
 
         status.setText(
             when (phase) {
@@ -234,13 +259,11 @@ class MainActivity : Activity() {
 
     // ---------- helpers ----------
 
-    /** Text on a solid background, so the lane line never runs through the letters. */
     private fun plate(size: Float, bold: Boolean) = TextView(this).apply {
         textSize = size
         gravity = Gravity.CENTER
-        setTextColor(color(R.color.line))
+        setTextColor(color(R.color.ink))
         if (bold) typeface = Typeface.DEFAULT_BOLD
-        setBackgroundColor(color(R.color.asphalt))
         setPadding(dp(12), dp(6), dp(12), dp(6))
     }
 
