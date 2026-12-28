@@ -11,8 +11,8 @@ android {
         applicationId = "app.migmig.vpn"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2 // raise by 1 for every release
-        versionName = "0.2"
+        versionCode = 3 // raise by 1 for every release
+        versionName = "0.3"
     }
 
     // One small APK per processor type, plus one that fits every phone.

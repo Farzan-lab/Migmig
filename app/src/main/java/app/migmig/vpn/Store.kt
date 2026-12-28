@@ -20,12 +20,12 @@ class Store(context: Context) {
         set(v) = p.edit().putLong("checked", v).apply()
 
     private companion object {
-        const val DAY_MS = 24 * 3600_000L
+        const val TUNED_MS = 3 * 3600_000L
     }
 
     fun bestRoute(network: String): String? = p.getString("best:$network", null)
-    /** The best route was measured with a download in the last day. */
-    fun isTuned(network: String) = System.currentTimeMillis() - p.getLong("tuned:$network", 0) in 0 until DAY_MS
+    /** The best route was measured with a download in the last hours. */
+    fun isTuned(network: String) = System.currentTimeMillis() - p.getLong("tuned:$network", 0) in 0 until TUNED_MS
     fun setTuned(network: String, id: String) = p.edit()
         .putString("best:$network", id).putLong("tuned:$network", System.currentTimeMillis()).apply()
 

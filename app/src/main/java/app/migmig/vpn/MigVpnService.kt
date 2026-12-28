@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Handler
 import android.os.HandlerThread
@@ -44,6 +45,9 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
     private var failures = 0
     private var lastCheck = 0L
     private var running = false
+    private var quality: Quality? = null
+    private var nextSearch = 0L
+    @Volatile private var searching = false
     @Volatile private var lastStartId = 0
 
     @Volatile private var stopping = false
@@ -125,30 +129,74 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         showNote(getString(R.string.connected))
         scheduleCheck()
         updateProfile(viaTunnel = true)
-        if (pinned < 0) measureRoutes(p, key)
+        quality = Quality(win.ms)
+        optimize(slow = false)
     }
 
+    // ---------- finding a faster route while connected ----------
+
     /**
-     * Once a day per network: finds the route with the best real speed, for the next connection.
-     * The current connection is not interrupted, so videos and calls go on.
+     * Looks for a faster route next to the running connection, which goes on undisturbed.
+     * [slow] is true when the ping went up; false for the regular measurement every few hours.
      */
-    private fun measureRoutes(p: Profile, key: String) {
-        if (p.routes.size < 2 || store.isTuned(key)) return
+    private fun optimize(slow: Boolean) {
+        val p = profile ?: return
         val px = proxy ?: return
+        val key = networkKey()
+        if (searching || p.routes.size < 2 || p.routes.any { it.id == store.pinned }) return
+        val now = SystemClock.elapsedRealtime()
+        if (if (slow) now < nextSearch else store.isTuned(key)) return
+        nextSearch = now + SEARCH_PAUSE_MS
+        searching = true
         val current = active
         Thread {
-            Thread.sleep(5_000) // the first pages of the user come first
-            val times = HashMap<Int, Long>()
-            for (i in p.routes.indices.sortedByDescending { it == current }.take(6)) {
-                if (stopping || proxy !== px) return@Thread
-                runCatching { px.timeDownload(CoreConfig.user(i)) }.onSuccess { times[i] = it }
-                if (i == current && i !in times) return@Thread // the test site itself may be unreachable
+            try {
+                fun alive() = !stopping && proxy === px
+                fun measure(routes: List<Int>, run: (Int) -> Long): Map<Int, Long> {
+                    val times = HashMap<Int, Long>()
+                    for (i in routes) if (alive()) runCatching { run(i) }.onSuccess { times[i] = it }
+                    return times
+                }
+                if (!slow) Thread.sleep(5_000) // the first pages of the user come first
+                var routes = (listOf(current) + p.routes.indices.filter { it != current }).take(6)
+                if (slow) {
+                    // Cheap test first: only pings, best of two.
+                    val pings = measure(routes) { i -> minOf(px.ping(CoreConfig.user(i), 5000), px.ping(CoreConfig.user(i), 5000)) }
+                    routes = listOf(current, Quality.better(pings, current, 0.6) ?: return@Thread)
+                }
+                // A low ping can hide a throttled route, so real speed decides.
+                val speeds = measure(routes) { px.timeDownload(CoreConfig.user(it)) }
+                if (!alive() || current !in speeds) return@Thread
+                val pick = Quality.better(speeds, current, if (slow) 0.95 else 0.75)
+                engine.post { if (alive()) store.setTuned(key, p.routes[pick ?: current].id) }
+                if (pick == null || !waitForQuiet(::alive) && !slow) return@Thread
+                engine.post { guarded { if (alive() && VpnState.phase == Phase.CONNECTED) switchTo(p, pick) } }
+            } finally {
+                searching = false
             }
-            val best = times.minByOrNull { it.value } ?: return@Thread
-            // A small difference is only noise.
-            val pick = if (best.value < times.getValue(current) * 0.75) best.key else current
-            engine.post { if (!stopping && proxy === px) store.setTuned(key, p.routes[pick].id) }
         }.start()
+    }
+
+    /** Changing the route restarts open connections, so wait up to a minute for a pause in the traffic. */
+    private fun waitForQuiet(alive: () -> Boolean): Boolean {
+        val uid = android.os.Process.myUid()
+        var before = TrafficStats.getUidRxBytes(uid)
+        repeat(30) {
+            Thread.sleep(2_000)
+            if (!alive()) return false
+            val now = TrafficStats.getUidRxBytes(uid)
+            if (now - before < 30_000) return true
+            before = now
+        }
+        return false
+    }
+
+    private fun switchTo(p: Profile, route: Int) {
+        startCore(p, route)
+        quality = null // the new route gets its own normal value
+        VpnState.set(Phase.CONNECTED, p.routes[route].name, VpnState.ping)
+        engine.removeCallbacks(checkTask)
+        engine.postDelayed(checkTask, 1_000) // proves that the new route works, or reconnects
     }
 
     private fun onAllFailed() {
@@ -195,9 +243,9 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
 
     // ---------- staying connected ----------
 
-    private fun scheduleCheck() {
+    private fun scheduleCheck(delayMs: Long = CHECK_MS) {
         engine.removeCallbacks(checkTask)
-        if (getSystemService(PowerManager::class.java).isInteractive) engine.postDelayed(checkTask, CHECK_MS)
+        if (getSystemService(PowerManager::class.java).isInteractive) engine.postDelayed(checkTask, delayMs)
     }
 
     private fun check() {
@@ -212,7 +260,10 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         if (stopping || r.cancelled || VpnState.phase != Phase.CONNECTED) return
         if (win == null) return reconnect(0)
         VpnState.set(Phase.CONNECTED, VpnState.route, win.ms)
-        scheduleCheck()
+        val q = quality ?: Quality(win.ms).also { quality = it }
+        val verdict = q.add(win.ms)
+        scheduleCheck(if (verdict == Quality.Verdict.SUSPECT) 8_000 else CHECK_MS)
+        optimize(slow = verdict == Quality.Verdict.SLOW)
     }
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -371,7 +422,8 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
     companion object {
         const val ACTION_STOP = "app.migmig.vpn.STOP"
         private const val NOTE_ID = 1
-        private const val CHECK_MS = 90_000L
+        private const val CHECK_MS = 60_000L
+        private const val SEARCH_PAUSE_MS = 5 * 60_000L
         private const val UPDATE_MS = 12 * 3600_000L
 
         fun start(c: Context) = Compat.startService(c, Intent(c, MigVpnService::class.java))
