@@ -1,5 +1,6 @@
 import Foundation
 import NetworkExtension
+import UserNotifications
 
 /// Controls the tunnel from the app's side.
 @MainActor
@@ -75,6 +76,8 @@ final class VPN: ObservableObject {
             }
             phase = .connecting
             try manager.connection.startVPNTunnel()
+            // Optional: the VPN works the same without it.
+            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
         } catch {
             message = "اتصال شروع نشد: \(error.localizedDescription)"
             refresh()

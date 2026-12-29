@@ -1,5 +1,5 @@
 // Keeps the page on the phone, so it also opens without internet.
-const NAME = 'migmig-1', FILES = ['./', 'manifest.json', 'icon-180.png', 'icon-512.png'];
+const NAME = 'migmig-2', FILES = ['./', 'manifest.json', 'icon-180.png', 'icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(NAME).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', e => {

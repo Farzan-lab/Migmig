@@ -93,7 +93,7 @@ struct HomeView: View {
         case .off: return vpn.hasCode ? "وصل نیستید" : "خوش آمدید"
         case .connecting: return "در حال اتصال…"
         case .connected: return "وصل هستید"
-        case .retrying: return "در جست‌وجوی مسیر دیگر…"
+        case .retrying: return "در جست‌وجوی مسیر…"
         case .noNetwork: return "گوشی اینترنت ندارد"
         }
     }
@@ -103,7 +103,7 @@ struct HomeView: View {
         case .off: return vpn.hasCode ? "برای اتصال، دکمه را بزنید." : "کد دعوت را کپی کنید و دکمه را بزنید."
         case .connecting: return ""
         case .connected: return "\(vpn.route)، \(vpn.ping.formatted(.number.grouping(.never).locale(Locale(identifier: "fa")))) میلی‌ثانیه"
-        case .retrying: return "اینترنت ضعیف است یا مسیرها بسته‌اند. خودکار دوباره تلاش می‌کنیم."
+        case .retrying: return "اینترنت ضعیف است. صبر کنید؛ خودکار وصل می‌شود."
         case .noNetwork: return "با روشن شدن وای‌فای یا دیتا، خودکار وصل می‌شود."
         }
     }

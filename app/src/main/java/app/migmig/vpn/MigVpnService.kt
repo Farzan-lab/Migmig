@@ -45,9 +45,11 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
     private var failures = 0
     private var lastCheck = 0L
     private var running = false
+    @Volatile private var connectedSince = 0L
     private var quality: Quality? = null
     private var nextSearch = 0L
     @Volatile private var searching = false
+    private var keepCore = false
     @Volatile private var lastStartId = 0
 
     @Volatile private var stopping = false
@@ -72,8 +74,8 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         }
         // Any other start (button, restart by the system, "Always-on VPN") means: connect.
         stopping = false
-        Compat.foreground(this, NOTE_ID, note(getString(R.string.connecting)))
         VpnState.set(Phase.CONNECTING)
+        Compat.foreground(this, NOTE_ID, note())
         engine.post { guarded { begin() } }
         return START_STICKY
     }
@@ -89,7 +91,8 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         reconnect(0)
     }
 
-    private fun reconnect(delayMs: Long) {
+    private fun reconnect(delayMs: Long, keep: Boolean = false) {
+        keepCore = keep
         engine.removeCallbacks(connectTask)
         engine.removeCallbacks(checkTask)
         engine.postDelayed(connectTask, delayMs)
@@ -100,23 +103,29 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
     private fun connect() {
         val p = profile ?: return
         VpnState.set(if (failures == 0) Phase.CONNECTING else Phase.RETRYING)
+        showNote()
         openTun()
+        val keep = keepCore && core != null
+        keepCore = false
 
         val key = networkKey()
         val pinned = p.routes.indexOfFirst { it.id == store.pinned }
-        val order = if (pinned >= 0) listOf(pinned) else {
-            val best = p.routes.indexOfFirst { it.id == store.bestRoute(key) }
-            p.routes.indices.sortedByDescending { it == best }
+        // A route chosen by hand comes alone at first. If it does not work, being online matters more.
+        val alone = pinned >= 0 && failures == 0
+        val order = if (alone) listOf(pinned) else {
+            val best = if (pinned >= 0) pinned else p.routes.indexOfFirst { it.id == store.bestRoute(key) }
+            p.routes.indices.sortedByDescending { it == if (keep) active else best }
         }
 
         // The tunnel starts on the best guess at once; the race confirms it or finds a better one.
-        startCore(p, order[0])
+        // After a silent check the core stays: a restart would cut downloads that are only slow.
+        if (!keep || order[0] != active) startCore(p, order[0])
         // On a new network nothing is known yet, so all routes start almost together.
         val known = pinned >= 0 || store.bestRoute(key) != null
-        val r = Racer(staggerMs = if (known) 1500 else 250).also { racer = it }
+        val r = Racer(staggerMs = if (known) 1500 else 400, limitMs = if (alone) 20_000 else 90_000).also { racer = it }
         if (stopping) return
         val px = proxy!!
-        val win = r.race(order) { i, ms, onOpen -> px.ping(CoreConfig.user(i), ms, onOpen) }
+        val win = r.race(order, late = lifelines(p) - order[0], onSlow = ::showSlow) { i, ms, onOpen -> px.ping(CoreConfig.user(i), ms, onOpen) }
         racer = null
         if (stopping || r.cancelled) return // cancelled: the network callback starts a new attempt
         if (win == null) return onAllFailed()
@@ -124,13 +133,24 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         if (win.route != active) startCore(p, win.route)
         failures = 0
         lastCheck = SystemClock.elapsedRealtime()
-        if (pinned < 0 && !store.isTuned(key)) store.setBestRoute(key, p.routes[win.route].id)
+        if (pinned < 0 && !p.routes[win.route].last && !store.isTuned(key)) store.setBestRoute(key, p.routes[win.route].id)
         VpnState.set(Phase.CONNECTED, p.routes[win.route].name, win.ms)
-        showNote(getString(R.string.connected))
+        if (connectedSince == 0L) connectedSince = System.currentTimeMillis()
+        showNote()
         scheduleCheck()
         updateProfile(viaTunnel = true)
         quality = Quality(win.ms)
-        optimize(slow = false)
+        // Measuring real speed costs 400 KB per route. On weak internet that would block the user for minutes.
+        if (win.ms < WEAK_MS) optimize(slow = false)
+    }
+
+    private fun lifelines(p: Profile) = p.routes.indices.filter { p.routes[it].last }.toSet()
+
+    /** The first answer takes long: say so, instead of showing "connecting" for half a minute. */
+    private fun showSlow() {
+        if (stopping || network == null) return
+        VpnState.set(Phase.RETRYING)
+        showNote()
     }
 
     // ---------- finding a faster route while connected ----------
@@ -143,6 +163,7 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         val p = profile ?: return
         val px = proxy ?: return
         val key = networkKey()
+        if (p.routes[active].last) return leaveLifeline(p, px)
         if (searching || p.routes.size < 2 || p.routes.any { it.id == store.pinned }) return
         val now = SystemClock.elapsedRealtime()
         if (if (slow) now < nextSearch else store.isTuned(key)) return
@@ -158,11 +179,16 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
                     return times
                 }
                 if (!slow) Thread.sleep(5_000) // the first pages of the user come first
-                var routes = (listOf(current) + p.routes.indices.filter { it != current }).take(6)
+                var routes = (listOf(current) + p.routes.indices.filter { it != current && !p.routes[it].last }).take(6)
                 if (slow) {
                     // Cheap test first: only pings, best of two.
-                    val pings = measure(routes) { i -> minOf(px.ping(CoreConfig.user(i), 5000), px.ping(CoreConfig.user(i), 5000)) }
-                    routes = listOf(current, Quality.better(pings, current, 0.6) ?: return@Thread)
+                    val pings = measure(routes) { i -> minOf(px.ping(CoreConfig.user(i), PATIENT_MS), px.ping(CoreConfig.user(i), PATIENT_MS)) }
+                    val other = Quality.better(mapOf(current to PATIENT_MS.toLong()) + pings, current, 0.6) ?: return@Thread
+                    if ((pings[current] ?: Long.MAX_VALUE) > WEAK_MS) { // too weak for downloads: the ping decides
+                        engine.post { guarded { if (alive() && VpnState.phase == Phase.CONNECTED) switchTo(p, other) } }
+                        return@Thread
+                    }
+                    routes = listOf(current, other)
                 }
                 // A low ping can hide a throttled route, so real speed decides.
                 val speeds = measure(routes) { px.timeDownload(CoreConfig.user(it)) }
@@ -171,6 +197,25 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
                 engine.post { if (alive()) store.setTuned(key, p.routes[pick ?: current].id) }
                 if (pick == null || !waitForQuiet(::alive) && !slow) return@Thread
                 engine.post { guarded { if (alive() && VpnState.phase == Phase.CONNECTED) switchTo(p, pick) } }
+            } finally {
+                searching = false
+            }
+        }.start()
+    }
+
+    /** The lifeline only carries messages, so look for a normal route again and again, next to it. */
+    private fun leaveLifeline(p: Profile, px: LocalProxy) {
+        val normal = p.routes.indices.filter { !p.routes[it].last }
+        val now = SystemClock.elapsedRealtime()
+        if (searching || normal.isEmpty() || now < nextSearch) return
+        nextSearch = now + LIFELINE_PAUSE_MS
+        searching = true
+        Thread {
+            try {
+                val win = Racer(limitMs = 40_000, againMs = 20_000).race(normal) { i, ms, onOpen -> px.ping(CoreConfig.user(i), ms, onOpen) }
+                if (win != null) engine.post {
+                    guarded { if (!stopping && proxy === px && VpnState.phase == Phase.CONNECTED) switchTo(p, win.route) }
+                }
             } finally {
                 searching = false
             }
@@ -195,6 +240,7 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         startCore(p, route)
         quality = null // the new route gets its own normal value
         VpnState.set(Phase.CONNECTED, p.routes[route].name, VpnState.ping)
+        showNote()
         engine.removeCallbacks(checkTask)
         engine.postDelayed(checkTask, 1_000) // proves that the new route works, or reconnects
     }
@@ -202,11 +248,15 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
     private fun onAllFailed() {
         failures++
         VpnState.set(if (network == null) Phase.NO_NETWORK else Phase.RETRYING)
-        showNote(getString(R.string.retrying))
+        connectedSince = 0
+        showNote()
         // All servers may be blocked. A signed update can still bring new ones.
         if (network == null) return // the network callback reconnects
         if (failures % 3 == 1) updateProfile(viaTunnel = false)
-        reconnect((5_000L shl minOf(failures - 1, 4)).coerceAtMost(60_000))
+        // The search itself was long, so the pause can be short while the user is looking at the phone.
+        // The core stays for two more searches: half-open connections in it may still succeed.
+        val awake = getSystemService(PowerManager::class.java).isInteractive
+        reconnect((2_000L shl minOf(failures - 1, 5)).coerceAtMost(if (awake) 10_000 else 60_000), keep = failures % 3 != 0)
     }
 
     private fun openTun() {
@@ -252,19 +302,26 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         if (VpnState.phase != Phase.CONNECTED) return
         val px = proxy ?: return
         lastCheck = SystemClock.elapsedRealtime()
-        // Two attempts, so one lost packet on a weak network does not cause a reconnect.
-        val r = Racer(staggerMs = 2500, timeoutMs = 6000).also { racer = it }
+        received() // from here on the counter counts from zero
+        val r = Racer(limitMs = CHECK_LIMIT_MS, againMs = 4_000).also { racer = it }
         if (stopping) return
-        val win = r.race(listOf(active, active)) { i, ms, onOpen -> px.ping(CoreConfig.user(i), ms, onOpen) }
+        val win = r.race(listOf(active)) { i, ms, onOpen -> px.ping(CoreConfig.user(i), ms, onOpen) }
         racer = null
         if (stopping || r.cancelled || VpnState.phase != Phase.CONNECTED) return
-        if (win == null) return reconnect(0)
+        if (win == null) {
+            // A full line makes the check late too. Data that still arrives proves that the route works.
+            if (received() > ALIVE_BYTES) return scheduleCheck(20_000)
+            return reconnect(0, keep = true)
+        }
         VpnState.set(Phase.CONNECTED, VpnState.route, win.ms)
         val q = quality ?: Quality(win.ms).also { quality = it }
         val verdict = q.add(win.ms)
         scheduleCheck(if (verdict == Quality.Verdict.SUSPECT) 8_000 else CHECK_MS)
-        optimize(slow = verdict == Quality.Verdict.SLOW)
+        if (win.ms < WEAK_MS || verdict == Quality.Verdict.SLOW || profile?.routes?.get(active)?.last == true) optimize(slow = verdict == Quality.Verdict.SLOW)
     }
+
+    /** Bytes that came through the active route since the last call. Direct (.ir) traffic does not count. */
+    private fun received(): Long = runCatching { Quality.bytesThrough(core!!.queryAllOutboundTrafficStats(), CoreConfig.user(active)) }.getOrDefault(0)
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
@@ -298,7 +355,10 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
             if (n != network) return
             network = null
             if (!stopping) {
+                racer?.cancel() // nothing can answer now; onAvailable starts again
                 VpnState.set(Phase.NO_NETWORK)
+                connectedSince = 0
+                showNote()
                 engine.post { engine.removeCallbacks(checkTask) }
             }
         }
@@ -362,6 +422,7 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         stopping = true
         racer?.cancel()
         VpnState.set(Phase.OFF, error = error)
+        connectedSince = 0
         engine.post {
             if (!stopping) return@post // connected again in the meantime
             release()
@@ -397,22 +458,47 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
 
     // ---------- notification and core callbacks ----------
 
-    private fun note(text: String): Notification {
+    /** Always shows the real state: what is happening, which route, and how long it has been connected. */
+    private fun note(): Notification {
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
         val stop = PendingIntent.getService(this, 1, Intent(this, MigVpnService::class.java).setAction(ACTION_STOP), flags)
+        val phase = VpnState.phase
+        val on = phase == Phase.CONNECTED
+        val since = connectedSince
         return Compat.notification(this)
-            .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(text)
+            .setSmallIcon(if (on) R.drawable.ic_stat else R.drawable.ic_stat_wait)
+            .setColor(getColor(if (on) R.color.go else R.color.lane))
+            .setContentTitle(
+                getString(
+                    when (phase) {
+                        Phase.CONNECTED -> R.string.connected
+                        Phase.RETRYING -> R.string.retrying
+                        Phase.NO_NETWORK -> R.string.no_network
+                        else -> R.string.connecting
+                    },
+                ),
+            )
+            .setContentText(
+                when (phase) {
+                    Phase.CONNECTED -> getString(R.string.note_route, VpnState.route)
+                    Phase.RETRYING -> getString(R.string.note_retrying)
+                    Phase.NO_NETWORK -> getString(R.string.no_network_hint)
+                    else -> null
+                },
+            )
+            .setShowWhen(on && since > 0)
+            .setWhen(since)
+            .setUsesChronometer(on && since > 0)
+            .setOnlyAlertOnce(true)
             .setContentIntent(open)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, getString(R.string.disconnect), stop).build())
             .build()
     }
 
-    private fun showNote(text: String) {
-        if (!stopping) getSystemService(NotificationManager::class.java).notify(NOTE_ID, note(text))
+    private fun showNote() {
+        if (!stopping) getSystemService(NotificationManager::class.java).notify(NOTE_ID, note())
     }
 
     override fun startup(): Long = 0
@@ -423,6 +509,11 @@ class MigVpnService : VpnService(), CoreCallbackHandler {
         const val ACTION_STOP = "app.migmig.vpn.STOP"
         private const val NOTE_ID = 1
         private const val CHECK_MS = 60_000L
+        private const val CHECK_LIMIT_MS = 30_000L
+        private const val WEAK_MS = 2_500L
+        private const val LIFELINE_PAUSE_MS = 2 * 60_000L
+        private const val PATIENT_MS = 15_000
+        private const val ALIVE_BYTES = 8_000L
         private const val SEARCH_PAUSE_MS = 5 * 60_000L
         private const val UPDATE_MS = 12 * 3600_000L
 

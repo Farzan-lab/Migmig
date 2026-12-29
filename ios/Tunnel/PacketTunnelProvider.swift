@@ -6,6 +6,7 @@ import NetworkExtension
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var engine: Engine?
     private var monitor: NWPathMonitor?
+    private let notifier = Notifier()
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let settings = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
@@ -22,10 +23,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             // iOS waits for the first answer. Later changes are shown as "reasserting".
             let answer = FirstAnswer(completionHandler)
-            let engine = Engine(profile: profile, pinned: pinned, tun: tun) { [weak self] connected in
+            let engine = Engine(profile: profile, pinned: pinned, tun: tun) { [weak self] connected, route in
                 DispatchQueue.main.async {
                     self?.reasserting = !connected
                     answer.give()
+                    self?.notifier.change(connected: connected, route: route)
                 }
             }
             self.engine = engine
@@ -36,6 +38,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         monitor?.cancel()
+        DispatchQueue.main.async { self.notifier.clear() }
         let engine = engine
         self.engine = nil
         Task {

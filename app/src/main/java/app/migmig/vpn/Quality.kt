@@ -23,6 +23,12 @@ class Quality(firstPing: Long) {
     }
 
     companion object {
+        /** Reads one route's received bytes from the core's counters: "tag,direction,value;…". */
+        fun bytesThrough(stats: String, route: String): Long =
+            stats.split(';').map { it.split(',') }
+                .filter { it.size == 3 && it[0] == route && it[1] == "downlink" }
+                .sumOf { it[2].toLongOrNull() ?: 0 }
+
         /** The fastest other route, if it is clearly faster than the current one. */
         fun better(times: Map<Int, Long>, current: Int, factor: Double): Int? {
             val now = times[current] ?: return null

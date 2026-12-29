@@ -10,8 +10,10 @@
     <string name="welcome_hint">کد دعوت را کپی کنید و دکمه را بزنید.</string>
     <string name="connecting">در حال اتصال…</string>
     <string name="connected">وصل هستید</string>
-    <string name="retrying">در جست‌وجوی مسیر دیگر…</string>
-    <string name="retrying_hint">اینترنت ضعیف است یا مسیرها بسته‌اند. خودکار دوباره تلاش می‌کنیم.</string>
+    <string name="note_route">مسیر %1$s</string>
+    <string name="note_retrying">خودکار دوباره تلاش می‌کنیم.</string>
+    <string name="retrying">در جست‌وجوی مسیر…</string>
+    <string name="retrying_hint">اینترنت ضعیف است. صبر کنید؛ خودکار وصل می‌شود.</string>
     <string name="no_network">گوشی اینترنت ندارد</string>
     <string name="no_network_hint">با روشن شدن وای‌فای یا دیتا، خودکار وصل می‌شود.</string>
     <string name="route_detail">%1$s، %2$s میلی‌ثانیه</string>

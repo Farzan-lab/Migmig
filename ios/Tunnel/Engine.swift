@@ -7,7 +7,7 @@ actor Engine {
     private let tun: TunDevice
     private let store: EngineStore
     /// Called with true when the internet is really reachable, and with false while searching.
-    private let onChange: (Bool) -> Void
+    private let onChange: (Bool, String) -> Void
 
     private var job: Task<Void, Never>?
     private var proxy: LocalProxy?
@@ -15,12 +15,13 @@ actor Engine {
     private var failures = 0
     private var quality: Quality?
     private var asleep = false
+    private var keepCore = false
     private var online = true
     private var network = "other"
     private var nextSearch = Date.distantPast
     private(set) var status: TunnelStatus
 
-    init(profile: Profile, pinned: String?, tun: TunDevice, onChange: @escaping (Bool) -> Void) {
+    init(profile: Profile, pinned: String?, tun: TunDevice, onChange: @escaping (Bool, String) -> Void) {
         store = EngineStore(base: profile)
         self.profile = store.newest(profile)
         self.pinned = pinned
@@ -51,7 +52,7 @@ actor Engine {
         network = name
         if !online {
             status.phase = .noNetwork
-            onChange(false)
+            onChange(false, "")
         } else if !first {
             // Wi-Fi <-> mobile data: old connections are dead, so start again right away.
             failures = 0
@@ -60,6 +61,7 @@ actor Engine {
     }
 
     private func restart() {
+        keepCore = false
         let old = job
         old?.cancel()
         job = Task {
@@ -79,10 +81,13 @@ actor Engine {
             } else if !Task.isCancelled {
                 failures += 1
                 status.phase = online ? .retrying : .noNetwork
-                onChange(false)
+                // The core stays for two more searches: half-open connections in it may still succeed.
+                keepCore = failures % 3 != 0
+                onChange(false, "")
                 // All servers may be blocked. A signed update can still bring new ones.
                 if online, failures % 3 == 1, await update(throughTunnel: false) { continue }
-                await pause(min(60, 5 * pow(2, Double(min(failures - 1, 4)))))
+                // The search itself was long, so the pause can be short while the phone is in use.
+                await pause(min(asleep ? 60 : 10, 2 * pow(2, Double(min(failures - 1, 5)))))
             }
         }
     }
@@ -93,29 +98,42 @@ actor Engine {
         status.phase = failures == 0 ? .connecting : .retrying
         let fixed = profile.routes.firstIndex { $0.id == pinned }
         let best = profile.routes.firstIndex { $0.id == store.best(network) }
+        let keep = keepCore && proxy != nil && profile.routes.indices.contains(active)
+        keepCore = false
+        // A route chosen by hand comes alone at first. If it does not work, being online matters more.
+        let alone = fixed != nil && failures == 0
         let order: [Int]
-        if let fixed {
+        if alone, let fixed {
             order = [fixed]
-        } else if let best {
-            order = [best] + profile.routes.indices.filter { $0 != best }
+        } else if let first = keep ? active : fixed ?? best {
+            order = [first] + profile.routes.indices.filter { $0 != first }
         } else {
             order = Array(profile.routes.indices)
         }
 
-        guard startCore(order[0]), let px = proxy else { return false }
+        // After a silent check the core stays: a restart would cut downloads that are only slow.
+        if !keep || order[0] != active, !startCore(order[0]) { return false }
+        guard let px = proxy else { return false }
         let known = fixed != nil || best != nil
-        let win = await Racer.race(order, stagger: known ? 1.5 : 0.25) {
-            try await px.ping(CoreConfig.user($0), timeout: 9)
+        let win = await Racer.race(order, stagger: known ? 1.5 : 0.4, limit: alone ? 20 : 90, late: lifelines.subtracting([order[0]]), onSlow: { await self.showSlow() }) {
+            try await px.ping(CoreConfig.user($0), timeout: $1)
         }
         guard !Task.isCancelled, let win else { return false }
         if win.route != active, !startCore(win.route) { return false }
 
         failures = 0
         quality = Quality(firstPing: win.ms)
-        if fixed == nil, !store.isTuned(network) { store.setBest(network, profile.routes[win.route].id) }
+        if fixed == nil, !profile.routes[win.route].last, !store.isTuned(network) { store.setBest(network, profile.routes[win.route].id) }
         show(win.route, win.ms)
-        onChange(true)
+        onChange(true, status.route)
         return true
+    }
+
+    private var lifelines: Set<Int> { Set(profile.routes.indices.filter { profile.routes[$0].last }) }
+
+    /// The first answer takes long: say so, instead of showing "connecting" for half a minute.
+    private func showSlow() {
+        if online { status.phase = .retrying }
     }
 
     private func show(_ route: Int, _ ms: Int) {
@@ -144,7 +162,8 @@ actor Engine {
     private func watch() async {
         if await update(throughTunnel: true) { return }
         await pause(5) // the first pages of the user come first
-        await optimize(slow: false)
+        // Measuring real speed costs 400 KB per route. On weak internet that would block the user for minutes.
+        if status.ping < 2500, !profile.routes[active].last { await optimize(slow: false) }
         var delay = 60.0
         while !Task.isCancelled {
             await pause(delay)
@@ -152,12 +171,14 @@ actor Engine {
             if asleep { continue } // no work while the phone sleeps
             guard let px = proxy else { return }
             let route = active
-            // Two attempts, so one lost packet on a weak network does not cause a reconnect.
-            let win = await Racer.race([route, route], stagger: 2.5) { try await px.ping(CoreConfig.user($0), timeout: 6) }
+            let win = await Racer.race([route], stagger: 1, limit: 30, again: 4) {
+                try await px.ping(CoreConfig.user($0), timeout: $1)
+            }
             if Task.isCancelled { return }
             guard let win else {
                 if asleep { continue }
-                onChange(false)
+                keepCore = true
+                onChange(false, "")
                 return
             }
             show(route, win.ms)
@@ -165,7 +186,11 @@ actor Engine {
             let verdict = q.add(win.ms)
             quality = q
             delay = verdict == .suspect ? 8 : 60
-            await optimize(slow: verdict == .slow)
+            if profile.routes[active].last {
+                await leaveLifeline()
+            } else if win.ms < 2500 || verdict == .slow {
+                await optimize(slow: verdict == .slow)
+            }
         }
     }
 
@@ -175,16 +200,22 @@ actor Engine {
         if slow ? Date() < nextSearch : store.isTuned(network) { return }
         nextSearch = Date().addingTimeInterval(300)
         let current = active
-        var routes = Array(([current] + profile.routes.indices.filter { $0 != current }).prefix(6))
+        var routes = Array(([current] + profile.routes.indices.filter { $0 != current && !profile.routes[$0].last }).prefix(6))
 
         if slow {
             var pings: [Int: Int] = [:]
             for i in routes where !Task.isCancelled {
-                guard let a = try? await px.ping(CoreConfig.user(i), timeout: 5),
-                      let b = try? await px.ping(CoreConfig.user(i), timeout: 5) else { continue }
+                guard let a = try? await px.ping(CoreConfig.user(i), timeout: 15),
+                      let b = try? await px.ping(CoreConfig.user(i), timeout: 15) else { continue }
                 pings[i] = min(a, b)
             }
+            let measured = pings[current]
+            pings[current] = measured ?? 15_000
             guard let candidate = Quality.better(pings, than: current, factor: 0.6) else { return }
+            if (measured ?? .max) > 2500 { // too weak for downloads: the ping decides
+                if !Task.isCancelled { move(to: candidate) }
+                return
+            }
             routes = [current, candidate]
         }
         guard #available(iOS 17.0, macOS 14.0, *) else {
@@ -202,6 +233,18 @@ actor Engine {
         store.setTuned(network, profile.routes[pick ?? current].id)
         // The regular measurement only helps the next connection. Open videos and calls are not cut.
         if slow, let pick { move(to: pick) }
+    }
+
+    /// The lifeline only carries messages, so look for a normal route again and again, next to it.
+    private func leaveLifeline() async {
+        guard let px = proxy, Date() >= nextSearch else { return }
+        nextSearch = Date().addingTimeInterval(120)
+        let normal = profile.routes.indices.filter { !profile.routes[$0].last }
+        guard !normal.isEmpty else { return }
+        let win = await Racer.race(normal, stagger: 1.5, limit: 40, again: 20) {
+            try await px.ping(CoreConfig.user($0), timeout: $1)
+        }
+        if let win, !Task.isCancelled { move(to: win.route) }
     }
 
     private func move(to route: Int) {

@@ -6,6 +6,8 @@ struct Route {
     let id: String
     let name: String
     let outbound: [String: Any]
+    /// A very slow lifeline, used only while no other route works.
+    var last = false
 }
 
 enum ProfileError: Error {
@@ -33,7 +35,7 @@ struct Profile {
             guard let id = $0["id"] as? String, let name = $0["name"] as? String,
                   let out = $0["outbound"] as? [String: Any]
             else { throw ProfileError.damaged }
-            return Route(id: id, name: name, outbound: out)
+            return Route(id: id, name: name, outbound: out, last: $0["last"] as? Bool ?? false)
         }
         direct = o["direct"] as? [String] ?? []
         let update = o["update"] as? [String: Any]

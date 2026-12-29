@@ -30,15 +30,21 @@ final class CoreTests: XCTestCase {
         func wait(_ s: Double) async throws { try await Task.sleep(nanoseconds: UInt64(s * 1e9)) }
         let start = Date()
         // The first route hangs, the second answers.
-        let a = await Racer.race([0, 1], stagger: 0.2) { i in
+        let a = await Racer.race([0, 1], stagger: 0.2) { i, _ in
             try await wait(i == 0 ? 30 : 0.1)
             return 100
         }
         XCTAssertEqual(a?.route, 1)
         XCTAssertLessThan(Date().timeIntervalSince(start), 2)
         // Every route fails.
-        let b = await Racer.race([0, 1], stagger: 0.2) { _ in throw TimedOut() }
+        let b = await Racer.race([0, 1], stagger: 0.2, limit: 2) { _, _ in throw TimedOut() }
         XCTAssertNil(b)
+        // Weak internet: slow, but it does answer.
+        let c = await Racer.race([0], stagger: 0.2, again: 1) { _, _ in
+            try await wait(3)
+            return 3000
+        }
+        XCTAssertEqual(c?.route, 0)
     }
 
     func testQuality() {

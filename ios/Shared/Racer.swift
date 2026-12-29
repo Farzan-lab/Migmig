@@ -2,58 +2,82 @@ import Foundation
 
 /// Tries routes with a head start for the first one. The next route starts after `stagger` seconds, or at
 /// once when a route fails. The first route that really reaches the internet wins.
+///
+/// On weak internet an answer can take a minute. So a running attempt is never given up before `limit`;
+/// when it is silent for `again` seconds, a second one starts next to it, in case the first got lost.
 enum Racer {
     struct Win {
         let route: Int
         let ms: Int
     }
 
-    private enum Event {
-        case tick
-        case done(Win?)
+    private struct Lane {
+        let route: Int
+        let late: Bool
+        var startAt: Double
+        var running = 0
+        var fails = 0
+        var started = false
     }
 
-    static func race(_ order: [Int], stagger: Double, ping: @escaping (Int) async throws -> Int) async -> Win? {
-        await withTaskGroup(of: Event.self) { group -> Win? in
-            var next = 0
-            var running = 0
+    private enum Event {
+        case tick
+        case done(Int, Win?)
+    }
 
-            func startNext() {
-                guard next < order.count else { return }
-                let route = order[next]
-                next += 1
-                running += 1
-                group.addTask {
-                    guard let ms = try? await ping(route) else { return .done(nil) }
-                    return .done(Win(route: route, ms: ms))
+    /// `ping` gets the route and the seconds it may take. `onSlow` is called once after 8 seconds of silence.
+    /// Routes in `late` start only after 12 seconds.
+    static func race(
+        _ order: [Int], stagger: Double, limit: Double = 90, again: Double = 9, late: Set<Int> = [],
+        onSlow: @escaping () async -> Void = {}, ping: @escaping (Int, Double) async throws -> Int
+    ) async -> Win? {
+        let begin = Date()
+        return await withTaskGroup(of: Event.self) { group -> Win? in
+            var lanes = order.enumerated().map { Lane(route: $1, late: late.contains($1), startAt: late.contains($1) ? 12 : Double($0) * stagger) }
+            var slowTold = false
+            var ticking = false
+            defer { group.cancelAll() }
+
+            while !Task.isCancelled {
+                let t = Date().timeIntervalSince(begin)
+                if t >= limit { return nil }
+                if !slowTold, t >= 8 {
+                    slowTold = true
+                    await onSlow()
                 }
-                if next < order.count {
+                for i in lanes.indices where lanes[i].startAt <= t && lanes[i].running < 2 {
+                    lanes[i].running += 1
+                    lanes[i].started = true
+                    lanes[i].startAt = t + again
+                    let route = lanes[i].route
                     group.addTask {
-                        try? await Task.sleep(nanoseconds: UInt64(stagger * 1e9))
+                        guard let ms = try? await ping(route, limit - t) else { return .done(i, nil) }
+                        return .done(i, Win(route: route, ms: ms))
+                    }
+                }
+                // One short timer is enough: it also notices the start times that change on the way.
+                if !ticking {
+                    ticking = true
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: 200_000_000)
                         return .tick
                     }
                 }
-            }
-
-            startNext()
-            while !Task.isCancelled, let event = await group.next() {
+                guard let event = await group.next() else { return nil }
                 switch event {
                 case .tick:
-                    startNext()
-                case .done(let win):
-                    running -= 1
-                    if let win {
-                        group.cancelAll()
-                        return win
+                    ticking = false
+                case .done(let i, let win):
+                    if let win { return win }
+                    lanes[i].running -= 1
+                    // Refused: try again soon, but with growing pauses. Another route may start right away.
+                    if lanes[i].running == 0 {
+                        lanes[i].startAt = Date().timeIntervalSince(begin) + pow(2, Double(min(lanes[i].fails, 3)))
+                        lanes[i].fails += 1
                     }
-                    startNext()
-                    if running == 0 {
-                        group.cancelAll()
-                        return nil
-                    }
+                    if let next = lanes.firstIndex(where: { !$0.started && !$0.late }) { lanes[next].startAt = 0 }
                 }
             }
-            group.cancelAll()
             return nil
         }
     }

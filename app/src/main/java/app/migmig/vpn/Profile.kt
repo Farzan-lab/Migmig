@@ -12,7 +12,8 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-class Route(val id: String, val name: String, val outbound: JSONObject)
+/** [last]: a very slow lifeline, used only while no other route works. */
+class Route(val id: String, val name: String, val outbound: JSONObject, val last: Boolean = false)
 
 class AppUpdate(val version: Int, val url: String, val notes: String)
 
@@ -22,7 +23,7 @@ class Profile private constructor(val json: JSONObject) {
     val routes: List<Route> = json.getJSONArray("routes").let { a ->
         (0 until a.length()).map {
             val r = a.getJSONObject(it)
-            Route(r.getString("id"), r.getString("name"), r.getJSONObject("outbound"))
+            Route(r.getString("id"), r.getString("name"), r.getJSONObject("outbound"), r.optBoolean("last"))
         }
     }
     val direct: List<String> = strings(json.optJSONArray("direct"))

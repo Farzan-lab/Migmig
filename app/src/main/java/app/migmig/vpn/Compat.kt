@@ -21,7 +21,10 @@ object Compat {
         c.getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, c.getString(R.string.channel), NotificationManager.IMPORTANCE_LOW),
         )
-        return Notification.Builder(c, CHANNEL)
+        return Notification.Builder(c, CHANNEL).apply {
+            // Otherwise Android 12 and later may show it only after ten seconds.
+            if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
     }
 
     fun foreground(s: Service, id: Int, n: Notification) {

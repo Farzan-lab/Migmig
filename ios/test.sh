@@ -23,7 +23,7 @@ TEST_RUNNER_MIGMIG_CODE="$code" TEST_RUNNER_MIGMIG_OUT="$t/client.json" TEST_RUN
 sudo "$t/xray" run -config "$t/conf/config.json" &
 "$t/xray" run -config "$t/client.json" &
 sleep 3
-for user in r0 r1; do
+for user in r0 r1 r2; do
   answer=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -x "http://$user:test@127.0.0.1:18080" https://www.gstatic.com/generate_204 || true)
   echo "route $user: $answer"
   [ "$answer" = 204 ]

@@ -3,6 +3,7 @@
 
   sudo python3 migmig.py install [--name S1] [--sni HOST] [--cdn-domain HOST] [--update-url URL ...]
   sudo python3 migmig.py show                 print the invite code for the app
+  sudo python3 migmig.py weak                 add the routes for very bad internet to an installed server
   sudo python3 migmig.py add CODE             merge another server's invite code into this one
   sudo python3 migmig.py publish [--app-version N --app-url URL --notes TEXT]
                                               write update.mig (encrypted + signed)
@@ -17,8 +18,8 @@ STATE = Path(os.environ.get("MIGMIG_STATE", "/etc/migmig"))
 XRAY_CONF = Path(os.environ.get("MIGMIG_XRAY_CONF", "/usr/local/etc/xray"))
 SNI_CANDIDATES = ["www.amd.com", "www.samsung.com", "www.cisco.com"]
 PREFIX = "migmig1."
-TOOL_VERSION = 3
-XRAY_BIN = "/usr/local/bin/xray"
+TOOL_VERSION = 4
+XRAY_BIN = os.environ.get("MIGMIG_XRAY", "/usr/local/bin/xray")
 
 
 def run(*cmd, data=None, check=True):
@@ -126,9 +127,55 @@ def public_ip():
         sys.exit("Could not find this server's public IP. Run again with --ip YOUR_IP")
 
 
-def build(name, ip, sni, cdn):
+def weak_route(main, name, uid):
+    """The main route, but all apps share a few open connections. A new page then needs one round trip
+    instead of four, which decides on weak internet whether it opens at all."""
+    o = json.loads(json.dumps(main["outbound"]))
+    o["settings"]["id"] = uid
+    o["settings"].pop("flow", None)  # sharing does not work together with this option
+    o["mux"] = {"enabled": True, "concurrency": 8}
+    return {"id": f"{name}-weak", "name": f"{name} · اینترنت ضعیف", "outbound": o}
+
+
+def emergency(name, ip, listen, dns_domain):
+    """The lifeline: data travels inside DNS questions and answers. Very slow, enough for messages, but it can
+    work while everything except DNS is blocked. Returns the server's inbound and the app's route.
+
+    Without a domain the questions go straight to this server. With --dns-domain (a name whose NS record points
+    to this server) they can also travel through public DNS servers, which is much harder to block."""
+    keys = run(XRAY_BIN, "vlessenc").decode()
+    dec, enc = (re.search(f'"{k}": "([^"]+)"', keys)[1] for k in ("decryption", "encryption"))
+    uid = str(uuid.uuid4())
+    domain = [{"names": [dns_domain or f"{secrets.token_hex(3)}.net"], "edns0": 1232}]
+    # Small numbers: on a very slow line, sending more at once only fills the queue.
+    kcp = {"tti": 50, "uplinkCapacity": 1, "downlinkCapacity": 1, "cwndMultiplier": 2}
+    ask = [f"{ip}:53"] + (["8.8.8.8:53", "1.1.1.1:53"] if dns_domain else [])
+    inbound = {"tag": "dns", "listen": listen, "port": 53, "protocol": "vless",
+               "settings": {"users": [{"id": uid}], "decryption": dec},
+               "streamSettings": {"network": "mkcp", "kcpSettings": {**kcp, "mtu": 700},
+                                  "finalmask": {"udp": [{"type": "xdns", "settings": {"domains": domain}}]}}}
+    route = {"id": f"{name}-dns", "name": f"{name} · اضطراری", "last": True, "outbound": {
+        "protocol": "vless", "settings": {"address": ip, "port": 53, "id": uid, "encryption": enc},
+        "streamSettings": {"network": "mkcp", "kcpSettings": {**kcp, "mtu": 125},
+                           "finalmask": {"udp": [{"type": "xdns", "settings": {
+                               "domains": domain, "resolvers": [{"addrs": ask}]}}]}},
+        "mux": {"enabled": True, "concurrency": 64}}}
+    return inbound, route
+
+
+def listen_ip(public):
+    """Port 53 of 127.0.0.53 already belongs to Ubuntu, so listen on the outside address only."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+        try:
+            u.connect((public, 53))
+            return u.getsockname()[0]
+        except OSError:
+            return public
+
+
+def build(name, ip, sni, cdn, dns_domain=None):
     """Create secrets, the Xray server config and the matching client routes."""
-    uid, hy_auth, obfs = str(uuid.uuid4()), secrets.token_urlsafe(24), secrets.token_urlsafe(18)
+    uid, weak_uid, hy_auth, obfs = str(uuid.uuid4()), str(uuid.uuid4()), secrets.token_urlsafe(24), secrets.token_urlsafe(18)
     priv, pub = x25519()
     sid = secrets.token_hex(8)
     path = "/" + secrets.token_urlsafe(9)
@@ -143,7 +190,7 @@ def build(name, ip, sni, cdn):
 
     inbounds = [
         {"tag": "reality", "port": 443, "protocol": "vless",
-         "settings": {"users": [{"id": uid, "flow": "xtls-rprx-vision"}], "decryption": "none"},
+         "settings": {"users": [{"id": uid, "flow": "xtls-rprx-vision"}, {"id": weak_uid}], "decryption": "none"},
          "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
              "target": f"{sni}:443", "serverNames": [sni], "privateKey": priv, "shortIds": [sid]}}},
         {"tag": "hysteria", "port": 443, "protocol": "hysteria",
@@ -165,6 +212,7 @@ def build(name, ip, sni, cdn):
                                "tlsSettings": {"serverName": cdn or sni, "alpn": ["h3"], "pinnedPeerCertSha256": pin},
                                "finalmask": mask}}},
     ]
+    routes.append(weak_route(routes[0], name, weak_uid))
     if cdn:
         # Cloudflare connects to the origin on the same port, SSL mode "Full".
         inbounds.append(
@@ -179,6 +227,10 @@ def build(name, ip, sni, cdn):
                 "streamSettings": {"network": "xhttp", "security": "tls",
                                    "xhttpSettings": {"host": cdn, "path": path, "mode": "auto"},
                                    "tlsSettings": {"serverName": cdn, "fingerprint": "chrome"}}}})
+    if Path(XRAY_BIN).exists():
+        inbound, route = emergency(name, ip, listen_ip(ip), dns_domain)
+        inbounds.append(inbound)
+        routes.append(route)
     server = {
         # No access log: the server keeps no record of what anyone visits.
         "log": {"access": "none", "loglevel": "error"},
@@ -238,7 +290,7 @@ def cmd_install(a):
     if not sni:
         sys.exit("No cover site is reachable. Choose one with --sni HOST")
     print("[3/4] Creating keys and config ...")
-    routes = build(a.name, a.ip or public_ip(), sni, a.cdn_domain)
+    routes = build(a.name, a.ip or public_ip(), sni, a.cdn_domain, a.dns_domain)
     save_state(new_state(routes, a.update_url))
     if a.render_only:
         return
@@ -256,13 +308,13 @@ def cmd_install(a):
         "net.ipv4.tcp_slow_start_after_idle=0\nnet.ipv4.tcp_notsent_lowat=131072\n")
     run("sysctl", "--system", check=False)
     if b"Status: active" in (run("ufw", "status", check=False) if Path("/usr/sbin/ufw").exists() else b""):
-        for port in ["443/tcp", "443/udp"] + (["8443/tcp"] if a.cdn_domain else []):
+        for port in ["443/tcp", "443/udp", "53/udp"] + (["8443/tcp"] if a.cdn_domain else []):
             run("ufw", "allow", port)
     run(XRAY_BIN, "run", "-test", "-config", str(XRAY_CONF / "config.json"))
     run("systemctl", "enable", "xray")
     run("systemctl", "restart", "xray")
     check_running()
-    print("\nServer is running: OK\nIf your provider has its own firewall panel, open 443 TCP and 443 UDP there"
+    print("\nServer is running: OK\nIf your provider has its own firewall panel, open 443 TCP, 443 UDP and 53 UDP there"
           + (" and 8443 TCP." if a.cdn_domain else "."))
     print("\nThe invite code is saved. To see it: python3 migmig.py show\n"
           "Treat it like a password. Do not paste it in public or in a support chat.")
@@ -270,6 +322,47 @@ def cmd_install(a):
 
 def cmd_show(_):
     print("\nInvite code (treat it like a password):\n\n" + encode(profile(load_state())) + "\n")
+
+
+def cmd_weak(a):
+    """Adds the shared route and the lifeline. All keys stay, so invite codes in use go on working."""
+    s = load_state()
+    conf = XRAY_CONF / "config.json"
+    before = conf.read_text()
+    server = json.loads(before)
+    users = next(i for i in server["inbounds"] if i["tag"] == "reality")["settings"]["users"]
+    main = next(r for r in s["routes"] if r["outbound"]["settings"].get("id") == users[0]["id"])
+    name, ip = main["id"].rsplit("-", 1)[0], main["outbound"]["settings"]["address"]
+    have = {r["id"] for r in s["routes"]}
+    new = []
+    if f"{name}-weak" not in have:
+        users.append({"id": str(uuid.uuid4())})
+        new.append(weak_route(main, name, users[-1]["id"]))
+    if f"{name}-dns" not in have or a.dns_domain:
+        inbound, route = emergency(name, ip, listen_ip(ip), a.dns_domain)
+        server["inbounds"] = [i for i in server["inbounds"] if i["tag"] != "dns"] + [inbound]
+        new.append(route)
+    if not new:
+        print("Both routes are already here. To see the code: python3 migmig.py show")
+        return
+    conf.write_text(json.dumps(server, indent=2))  # same file, so owner and permissions stay
+    try:
+        run(XRAY_BIN, "run", "-test", "-config", str(conf))
+        if b"Status: active" in (run("ufw", "status", check=False) if Path("/usr/sbin/ufw").exists() else b""):
+            run("ufw", "allow", "53/udp")
+        run("systemctl", "restart", "xray")
+        check_running()
+    except SystemExit:
+        conf.write_text(before)
+        run("systemctl", "restart", "xray", check=False)
+        print("Nothing was changed: the old settings are back.")
+        raise
+    ids = {r["id"] for r in new}
+    s["routes"] = [r for r in s["routes"] if r["id"] not in ids] + new
+    s["rev"] += 1
+    save_state(s)
+    print("The routes for very bad internet are ready: OK\nOld invite codes still work, but only the new code has the new routes.")
+    print("To see it: python3 migmig.py show")
 
 
 def cmd_add(a):
@@ -317,7 +410,10 @@ def cmd_appkey(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("weak")
+    c.add_argument("--dns-domain")
     c = sub.add_parser("install")
+    c.add_argument("--dns-domain")
     c.add_argument("--name", default="S1")
     c.add_argument("--ip")
     c.add_argument("--sni")

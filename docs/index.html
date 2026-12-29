@@ -55,7 +55,7 @@ async function read(text){
   let s=m[1].replace(/-/g,'+').replace(/_/g,'/');s+='='.repeat((4-s.length%4)%4);
   const raw=Uint8Array.from(atob(s),c=>c.charCodeAt(0));
   const p=JSON.parse(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
-  const servers=p.routes.map(r=>r.outbound).filter(o=>o.protocol==='vless'&&o.streamSettings.security==='reality').map((o,n)=>{
+  const servers=p.routes.map(r=>r.outbound).filter(o=>o.protocol==='vless'&&o.streamSettings.security==='reality'&&!o.mux).map((o,n)=>{
     const t=o.settings,r=o.streamSettings.realitySettings;
     const q=new URLSearchParams({encryption:'none',flow:t.flow||'',security:'reality',sni:r.serverName,fp:r.fingerprint,pbk:r.password,sid:r.shortId,spx:r.spiderX||'/',type:'tcp'});
     return{ip:t.address,link:`vless://${t.id}@${t.address}:${t.port}?${q}#MigMig${n?n+1:''}`}});

@@ -77,3 +77,13 @@ sudo python3 migmig.py publish --app-version 2 --app-url https://github.com/USER
 مجوز: GPL-3.0. هستهٔ Xray مجوز MPL-2.0 و AndroidLibXrayLite مجوز LGPL-3.0 دارد.
 
 </div>
+
+## Very bad internet
+
+`sudo python3 migmig.py weak` adds two routes to a server that is already installed. Old invite codes go on working;
+send the new code (`show`) to get the new routes in the app.
+
+- **اینترنت ضعیف**: the main route, but all apps share a few open connections, so pages need fewer round trips.
+- **اضطراری**: data inside DNS questions (UDP port 53). Only for messages. The app uses it when nothing else works,
+  and leaves it as soon as a normal route answers. With `--dns-domain t.example.com` (a name whose NS record points
+  to the server) it also goes through public DNS servers.
